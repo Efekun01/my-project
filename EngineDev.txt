@@ -1,0 +1,23 @@
+- Needs Create new template button in 'model studio' ->'detail inspector'
+
+- General modernization and ergonomicification of the UI must be performed.
+
+- Console needs to be massively more intuitive!
+
+- The UI gets pushed around and is mostly overfilled text, the text boxing/text placement should be improved.
+
+- The details inspector needs to be more intuitive, especially on the model studio side.
+
+- Load/Import buttons should open the file explorer like normal software.
+
+- Couldnt find a way to import model on rigging screen? At least should be made more obvious if it exists.
+
+- The 'color picker' in the model studio is atrocious, especially for lua scripting. Just the normal {R,G,B} for lua and a better system for doing it by hand. It also looks ugly as hell.
+
+- The Engine needs to become massively more capable of incorporating agentic coding into its workflow.
+
+- The world builder must be improved massively. It is extremely unintuitive.
+
+- The rigging needs more automation and Agentic AI application framework.
+
+- Project creation/selection should be more intuitive and be the first screen on startup.
