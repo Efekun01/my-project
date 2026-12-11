@@ -2,7 +2,7 @@
 
 ESP32-based local HMI/SCADA-style monitoring station for campus restrooms. A VL53L0X time-of-flight sensor measures the distance to the paper supply; a responsive, self-hosted dashboard displays its estimated fill level, alarms, trend and communication state. Telegram notifications are optional and run in a separate FreeRTOS task.
 
-![Desktop dashboard](docs/dashboard-desktop.png)
+![Desktop dashboard](-)
 
 ## Features
 
