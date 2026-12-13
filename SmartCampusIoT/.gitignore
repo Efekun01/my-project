@@ -1,0 +1,20 @@
+# Sensitive local configuration & runtime state (never commit)
+SmartCampusLocal/config.h
+campus_state.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Build & test artifacts
+*.exe
+*.obj
+*.pdb
+*.out
+build/
+
+# IDE / OS files
+.vscode/
+.DS_Store
+Thumbs.db
