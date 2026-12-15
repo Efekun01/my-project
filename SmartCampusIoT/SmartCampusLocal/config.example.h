@@ -23,11 +23,16 @@ constexpr char CHAT_ID[]   = "";
 
 // --- HARDWARE & CALIBRATION ---
 // Verify I2C/XSHUT pins for your exact ESP32 board (defaults target ESP32-S3).
-constexpr int I2C_SDA_PIN        = 8;
-constexpr int I2C_SCL_PIN        = 9;
-constexpr int VL53L0X_XSHUT_PIN  = 5;   // Cuts sensor standby draw during Deep Sleep (-1 = disabled)
-constexpr int THRESHOLD_FULL_MM  = 70;  // Full paper roll distance (mm)
-constexpr int THRESHOLD_EMPTY_MM = 130; // Empty roll/backplate distance (mm)
+constexpr int SENSOR_MODE                = 0;     // 0 = VL53L0X laser distance, 1 = XKC-Y25 only, 2 = Dual (VL53L0X + XKC-Y25)
+constexpr int I2C_SDA_PIN                = 8;
+constexpr int I2C_SCL_PIN                = 9;
+constexpr int VL53L0X_XSHUT_PIN          = 5;     // Cuts sensor standby draw during Deep Sleep (-1 = disabled)
+constexpr int THRESHOLD_FULL_MM          = 70;    // Full paper roll distance (mm)
+constexpr int THRESHOLD_EMPTY_MM         = 130;   // Empty roll/backplate distance (mm)
+constexpr int LIQUID_SENSOR_PIN          = -1;    // Unused in VL53L0X mode
+constexpr int LIQUID_POWER_PIN           = -1;    // Unused in VL53L0X mode
+constexpr bool LIQUID_USE_INTERNAL_PULLUP = false;
+constexpr bool LIQUID_DETECTED_HIGH      = true;
 
 // --- DEEP SLEEP & TIMING ---
 constexpr uint32_t SLEEP_MINUTES       = 15; // Paper wake period (15 min)

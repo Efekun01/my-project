@@ -50,22 +50,54 @@ class DemoAndFleetTests(unittest.TestCase):
             with urlopen(base + '/') as r:
                 self.assertIn(b'/api/state', r.read())
 
-            d.set_distance(100, 'paper')
-            d.set_distance(120, 'soap')
-
             with urlopen(base + '/api/state') as r:
                 self.assertEqual(r.headers.get('Access-Control-Allow-Origin'), '*')
                 state = json.load(r)
                 self.assertIn('node-paper-1', state['devices'])
                 self.assertIn('node-soap-1', state['devices'])
+                self.assertEqual(state['devices']['node-paper-1']['level_percent'], 75)
+                soap_init = state['devices']['node-soap-1']
+                self.assertEqual(soap_init['sensor_type'], 'dual_vl53l0x_xkc')
+                self.assertEqual(soap_init['distance_mm'], 121)
+                self.assertTrue(soap_init['liquid_detected'])
+                self.assertEqual(soap_init['level_percent'], 15)
+
+            d.set_distance(100, 'paper')
+            d.set_liquid(False, 'soap')
+
+            with urlopen(base + '/api/state') as r:
+                state = json.load(r)
                 self.assertEqual(state['devices']['node-paper-1']['level_percent'], 50)
-                self.assertEqual(state['devices']['node-soap-1']['distance_mm'], 120)
+                soap = state['devices']['node-soap-1']
+                self.assertEqual(soap['sensor_type'], 'dual_vl53l0x_xkc')
+                self.assertFalse(soap['liquid_detected'])
+                self.assertTrue(soap['liquid_override'])
+                self.assertEqual(soap['distance_mm'], 121)
+                self.assertEqual(soap['level_percent'], 0)
+                self.assertEqual(soap['status'], 'EMPTY')
+
+            d.set_liquid(True, 'soap')
+            d.set_distance(120, 'soap')
+            with urlopen(base + '/soap/api/reading') as r:
+                soap_vl = json.load(r)
+                self.assertEqual(soap_vl['device_id'], 'node-soap-1')
+                self.assertEqual(soap_vl['sensor_type'], 'dual_vl53l0x_xkc')
+                self.assertEqual(soap_vl['distance_mm'], 120)
+                self.assertTrue(soap_vl['liquid_detected'])
+                self.assertEqual(soap_vl['level_percent'], 17)
+
+            d.set_distance(-1, 'soap')
+            with urlopen(base + '/soap/api/reading') as r:
+                soap_fallback = json.load(r)
+                self.assertFalse(soap_fallback['vl53l0x_valid'])
+                self.assertIsNone(soap_fallback['distance_mm'])
+                self.assertTrue(soap_fallback['liquid_valid'])
+                self.assertTrue(soap_fallback['liquid_detected'])
+                self.assertEqual(soap_fallback['level_percent'], 100)
+                self.assertEqual(soap_fallback['status'], 'FULL')
 
             with urlopen(base + '/api/reading') as r:
                 self.assertEqual(json.load(r)['level_percent'], 50)
-
-            with urlopen(base + '/soap/api/reading') as r:
-                self.assertEqual(json.load(r)['device_id'], 'node-soap-1')
 
             req = Request(base + '/api/state', method='OPTIONS')
             with urlopen(req) as r:
@@ -88,6 +120,7 @@ class DemoAndFleetTests(unittest.TestCase):
 
                 paper_payload = json.dumps({
                     'device_id': 'node-paper-2',
+                    'sensor_type': 'vl53l0x',
                     'item': 'TUVALET KAĞIDI',
                     'location': 'A Blok / Zemin Kat',
                     'distance_mm': 85,
@@ -107,11 +140,18 @@ class DemoAndFleetTests(unittest.TestCase):
 
                 soap_payload = json.dumps({
                     'device_id': 'node-sabun-2',
+                    'sensor_type': 'dual_vl53l0x_xkc',
                     'item': 'SIVI SABUNLUK',
                     'location': 'A Blok / Sabunluk',
-                    'distance_mm': 130,
+                    'liquid_detected': False,
+                    'liquid_valid': True,
+                    'distance_mm': 125,
+                    'vl53l0x_valid': True,
+                    'liquid_override': True,
                     'status': 'EMPTY',
+                    'is_empty': True,
                     'level_percent': 0,
+                    'sensor_valid': True,
                 }).encode('utf-8')
                 req2 = Request(
                     base + '/api/push',
@@ -126,7 +166,12 @@ class DemoAndFleetTests(unittest.TestCase):
                     self.assertEqual(r.headers.get('Access-Control-Allow-Origin'), '*')
                     state = json.load(r)
                     self.assertEqual(state['devices']['node-paper-2']['category'], 'paper')
-                    self.assertEqual(state['devices']['node-sabun-2']['category'], 'soap')
+                    soap = state['devices']['node-sabun-2']
+                    self.assertEqual(soap['category'], 'soap')
+                    self.assertEqual(soap['sensor_type'], 'dual_vl53l0x_xkc')
+                    self.assertEqual(soap['distance_mm'], 125)
+                    self.assertFalse(soap['liquid_detected'])
+                    self.assertTrue(soap['liquid_override'])
 
                 opt_req = Request(base + '/api/push', method='OPTIONS')
                 with urlopen(opt_req) as r:
@@ -136,22 +181,30 @@ class DemoAndFleetTests(unittest.TestCase):
                 reloaded = server.StateStore(state_path).snapshot()
                 self.assertIn('node-paper-2', reloaded['devices'])
                 self.assertIn('node-sabun-2', reloaded['devices'])
+                self.assertFalse(reloaded['devices']['node-sabun-2']['liquid_detected'])
             finally:
                 srv.shutdown()
                 srv.server_close()
                 t.join()
 
-    def test_dashboard_header_in_sync(self):
+    def test_dashboard_header_and_source_in_sync(self):
         html = (ROOT / 'dashboard.html').read_text(encoding='utf-8')
         header = (ROOT / 'SmartCampusLocal' / 'dashboard.h').read_text(encoding='utf-8')
-        expected = (
+        cpp = (ROOT / 'SmartCampusLocal' / 'dashboard.cpp').read_text(encoding='utf-8')
+
+        expected_header = (
             '#pragma once\n'
-            '#include <Arduino.h>\n'
-            'static const char DASHBOARD_HTML[] PROGMEM = R"CAMPUS_HTML('
+            '#include <Arduino.h>\n\n'
+            'extern const char DASHBOARD_HTML[] PROGMEM;\n'
+        )
+        expected_cpp = (
+            '#include "dashboard.h"\n\n'
+            'const char DASHBOARD_HTML[] PROGMEM = R"CAMPUS_HTML('
             + html
             + ')CAMPUS_HTML";\n'
         )
-        self.assertEqual(header, expected)
+        self.assertEqual(header, expected_header)
+        self.assertEqual(cpp, expected_cpp)
 
 
 if __name__ == '__main__':

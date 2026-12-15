@@ -268,7 +268,26 @@ function updateNode(id, data){
   n.lastSeq = data.sequence;
   n.lastReceivedAt = data.received_at;
 
-  const valid = Number.isFinite(d) && d>=0 && data.sensor_valid!==false && e>f;
+  const isDual = (data.sensor_type === 'dual_vl53l0x_xkc');
+  const isLiquidBinary = (data.sensor_type === 'liquid_noncontact');
+  const hasLiquidField = (typeof data.liquid_detected === 'boolean');
+  const vlValid = (data.vl53l0x_valid !== false) && Number.isFinite(d) && d>=0 && e>f;
+  const hasLiq = (data.liquid_valid !== false) && hasLiquidField;
+
+  let valid = false;
+  let detected = false;
+  if(isDual){
+    valid = (data.sensor_valid !== false) && (vlValid || hasLiq || Number.isFinite(data.level_percent));
+    if(hasLiquidField) detected = data.liquid_detected;
+  }else if(isLiquidBinary){
+    valid = (data.sensor_valid !== false) && (hasLiquidField || Number.isFinite(data.level_percent));
+    if(valid){
+      detected = hasLiquidField ? data.liquid_detected : (data.level_percent > 0);
+    }
+  }else{
+    valid = Number.isFinite(d) && d>=0 && data.sensor_valid!==false && e>f;
+  }
+
   if(!valid){
     n.els.pct.textContent='—'; n.els.pctText.textContent='—'; n.els.scaleVal.textContent='—';
     n.els.gauge.style.setProperty('--gauge', COLORS.muted);
@@ -277,7 +296,11 @@ function updateNode(id, data){
     n.els.dist.textContent='—'; n.els.raw.textContent='HATA';
     setPill(n.els.status,'Ölçüm hatası','warn');
     n.els.aTitle.textContent='Sensör verisi geçersiz';
-    n.els.aBody.textContent='VL53L0X kablo ve görüş alanını kontrol edin.';
+    n.els.aBody.textContent = isDual
+      ? 'VL53L0X ve XKC-Y25 sensör bağlantılarını kontrol edin.'
+      : isLiquidBinary
+        ? 'Temassız sıvı sensörü (XKC-Y25) bağlantısını kontrol edin.'
+        : 'VL53L0X kablo ve görüş alanını kontrol edin.';
     n.els.alarm.className='alarm warn';
     n.sev=1; n.alarm=1;
     eventLog(n, 'ERR_'+data.sequence, 'Sensör ölçüm hatası', '—');
@@ -285,7 +308,25 @@ function updateNode(id, data){
     return;
   }
 
-  const p=pct(d,f,e), empty=data.status==='EMPTY'||d>=e;
+  let p = 0;
+  if(isDual){
+    if(Number.isFinite(data.level_percent)) p = data.level_percent;
+    else if(vlValid && hasLiq){
+      if(!detected) p = 0;
+      else { const vp = pct(d,f,e); p = vp < 10 ? 10 : vp; }
+    }else if(vlValid){
+      p = pct(d,f,e);
+    }else{
+      p = detected ? 100 : 0;
+    }
+  }else if(isLiquidBinary){
+    p = Number.isFinite(data.level_percent) ? data.level_percent : (detected ? 100 : 0);
+  }else{
+    p = pct(d,f,e);
+  }
+  const empty = isDual
+    ? (data.status==='EMPTY' || (hasLiq && !detected) || (!hasLiq && vlValid && d>=e) || p<=0)
+    : (isLiquidBinary ? (data.status==='EMPTY' || !detected) : (data.status==='EMPTY' || d>=e));
   const cls=empty||p<=5?'bad':p<=20?'warn':'good';
   const label=empty?'BOŞ':p<=5?'KRİTİK':p<=20?'DÜŞÜK':data.status==='FULL'?'DOLU':'NORMAL';
   n.sev=cls==='bad'?2:cls==='warn'?1:0;
@@ -298,12 +339,24 @@ function updateNode(id, data){
   n.els.bar.style.width=p+'%';
   n.els.bar.style.background=COLORS[cls];
 
-  n.els.dist.textContent=d+' mm';
+  if(isDual){
+    const vlTxt = vlValid ? (d+' mm') : 'VL53L0X yok';
+    const xkcTxt = hasLiq ? ('XKC: '+(detected?'Sıvı var':'Sıvı yok')) : 'XKC: —';
+    n.els.dist.textContent = vlTxt + ' · ' + xkcTxt;
+  }else if(isLiquidBinary){
+    n.els.dist.textContent = detected ? 'Sıvı var · XKC-Y25' : 'Sıvı yok · XKC-Y25';
+  }else{
+    n.els.dist.textContent = d+' mm';
+  }
   n.els.raw.textContent='Deep Sleep ('+sleepMin+' dk)';
   setPill(n.els.status, label, cls);
 
   n.els.aTitle.textContent = cls==='good' ? 'Seviye yeterli' : (empty ? 'Malzeme tükendi' : 'Yenileme gerekiyor');
-  n.els.aBody.textContent  = cls==='good' ? 'Ünite kullanıma hazır.' : (empty ? 'Personel acil dolum/yenileme yapmalı.' : 'Seviye %20 altına düştü, yenileme planlanmalı.');
+  if(isDual && hasLiq && !detected){
+    n.els.aBody.textContent = 'XKC-Y25 kritik düşük seviye doğruladı. Personel acil dolum yapmalı.';
+  }else{
+    n.els.aBody.textContent = cls==='good' ? 'Ünite kullanıma hazır.' : (empty ? 'Personel acil dolum/yenileme yapmalı.' : 'Seviye %20 altına düştü, yenileme planlanmalı.');
+  }
   n.els.alarm.className = 'alarm ' + cls;
 
   eventLog(n, label+'_'+data.sequence, label==='BOŞ'?'Tükendi':label==='DOLU'?'Yenilendi':label==='KRİTİK'?'Kritik seviye':label==='DÜŞÜK'?'Düşük seviye':'Normal seviye', pctStr);

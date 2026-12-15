@@ -3,6 +3,7 @@
 
 // Pure logic layer; compiled both by ESP32 firmware and host-side unit tests.
 enum TowelStatus { STATUS_UNKNOWN, STATUS_FULL, STATUS_MEDIUM, STATUS_EMPTY };
+enum SensorMode { SENSOR_VL53L0X = 0, SENSOR_LIQUID_NONCONTACT = 1, SENSOR_DUAL = 2 };
 
 inline const char* statusText(TowelStatus s) {
   switch (s) {
@@ -11,6 +12,11 @@ inline const char* statusText(TowelStatus s) {
     case STATUS_EMPTY:  return "EMPTY";
     default:            return "MEASURING";
   }
+}
+
+inline const char* sensorTypeText(SensorMode m) {
+  if (m == SENSOR_DUAL) return "dual_vl53l0x_xkc";
+  return (m == SENSOR_LIQUID_NONCONTACT) ? "liquid_noncontact" : "vl53l0x";
 }
 
 inline TowelStatus classifyDistance(int d, int full, int empty) {
@@ -26,6 +32,67 @@ inline int levelPercent(int d, int full, int empty) {
   if (d >= empty) return 0;
   // Round half up, with endpoint clamping above.
   return ((empty - d) * 100 + (empty - full) / 2) / (empty - full);
+}
+
+inline TowelStatus classifyLiquid(bool liquidDetected) {
+  return liquidDetected ? STATUS_FULL : STATUS_EMPTY;
+}
+
+inline int liquidLevelPercent(bool liquidDetected) {
+  return liquidDetected ? 100 : 0;
+}
+
+struct DualReading {
+  bool valid = false;
+  TowelStatus status = STATUS_UNKNOWN;
+  int percent = -1;
+  bool liquidOverride = false;
+};
+
+// Fuse top-mounted VL53L0X ranging with external XKC-Y25-V low-level verification.
+inline DualReading fuseSoapSensors(
+    bool vlValid,
+    int distanceMm,
+    int fullMm,
+    int emptyMm,
+    bool liquidValid,
+    bool liquidDetected) {
+  DualReading out;
+  if (vlValid && liquidValid) {
+    out.valid = true;
+    if (!liquidDetected) {
+      // Capacitive low-level check confirms reservoir is empty even if optical laser reflects off foam/wall.
+      out.status = STATUS_EMPTY;
+      out.percent = 0;
+      out.liquidOverride = (classifyDistance(distanceMm, fullMm, emptyMm) != STATUS_EMPTY);
+      return out;
+    }
+    TowelStatus vlStatus = classifyDistance(distanceMm, fullMm, emptyMm);
+    int vlPct = levelPercent(distanceMm, fullMm, emptyMm);
+    if (vlStatus == STATUS_EMPTY || vlPct < 10) {
+      // Capacitive sensor confirms liquid is still present; prevent false EMPTY from clear-soap pass-through.
+      out.status = STATUS_MEDIUM;
+      out.percent = 10;
+      out.liquidOverride = true;
+      return out;
+    }
+    out.status = vlStatus;
+    out.percent = vlPct;
+    return out;
+  }
+  if (vlValid) {
+    out.valid = true;
+    out.status = classifyDistance(distanceMm, fullMm, emptyMm);
+    out.percent = levelPercent(distanceMm, fullMm, emptyMm);
+    return out;
+  }
+  if (liquidValid) {
+    out.valid = true;
+    out.status = classifyLiquid(liquidDetected);
+    out.percent = liquidLevelPercent(liquidDetected);
+    return out;
+  }
+  return out;
 }
 
 // Telegram notification gate: preserves last confirmed state across invalid readings.
@@ -102,6 +169,35 @@ struct SensorBurst {
       }
     }
     return sorted[validCount / 2];
+  }
+};
+
+// 5-sample majority vote collector for digital non-contact liquid sensor (XKC-Y25).
+struct LiquidBurst {
+  static constexpr int CAPACITY = 5;
+
+  int detectedCount = 0;
+  int sampleCount = 0;
+
+  void reset() {
+    detectedCount = 0;
+    sampleCount = 0;
+  }
+
+  void record(bool detected) {
+    if (sampleCount >= CAPACITY) return;
+    ++sampleCount;
+    if (detected) {
+      ++detectedCount;
+    }
+  }
+
+  bool ready() const {
+    return sampleCount >= CAPACITY;
+  }
+
+  bool liquidDetected() const {
+    return sampleCount > 0 && detectedCount * 2 >= sampleCount;
   }
 };
 

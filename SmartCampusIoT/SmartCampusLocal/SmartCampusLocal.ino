@@ -19,7 +19,14 @@
 #include "level.h"
 #include "dashboard.h"
 
+static_assert(
+  SENSOR_MODE == SENSOR_VL53L0X || SENSOR_MODE == SENSOR_LIQUID_NONCONTACT || SENSOR_MODE == SENSOR_DUAL,
+  "Invalid SENSOR_MODE"
+);
 static_assert(THRESHOLD_EMPTY_MM > THRESHOLD_FULL_MM, "Invalid calibration");
+
+constexpr bool USES_VL53L0X = (SENSOR_MODE == SENSOR_VL53L0X || SENSOR_MODE == SENSOR_DUAL);
+constexpr bool USES_LIQUID_SENSOR = (SENSOR_MODE == SENSOR_LIQUID_NONCONTACT || SENSOR_MODE == SENSOR_DUAL);
 
 #define uS_TO_S_FACTOR 1000000ULL
 
@@ -32,6 +39,12 @@ RTC_DATA_ATTR uint32_t rtcSequence = 0;
 
 TowelStatus currentStatus = STATUS_UNKNOWN;
 int currentDistanceMm = -1;
+bool currentLiquidDetected = false;
+bool currentVlValid = false;
+bool currentLiquidValid = false;
+bool currentLiquidOverride = false;
+int currentLevelPercent = -1;
+bool currentSensorValid = false;
 const bool telegramEnabled = BOT_TOKEN[0] != '\0' && CHAT_ID[0] != '\0';
 
 String jsonString(const String& v) {
@@ -50,18 +63,28 @@ String jsonString(const String& v) {
 }
 
 void wakeSensorHardware() {
-  if (VL53L0X_XSHUT_PIN >= 0) {
+  if (USES_VL53L0X && VL53L0X_XSHUT_PIN >= 0) {
     gpio_hold_dis((gpio_num_t)VL53L0X_XSHUT_PIN);
     pinMode(VL53L0X_XSHUT_PIN, OUTPUT);
     digitalWrite(VL53L0X_XSHUT_PIN, HIGH);
     delay(15);
   }
+  if (USES_LIQUID_SENSOR && LIQUID_POWER_PIN >= 0) {
+    gpio_hold_dis((gpio_num_t)LIQUID_POWER_PIN);
+    pinMode(LIQUID_POWER_PIN, OUTPUT);
+    digitalWrite(LIQUID_POWER_PIN, HIGH);
+    delay(50);
+  }
 }
 
 void sleepSensorHardware() {
-  if (VL53L0X_XSHUT_PIN >= 0) {
+  if (USES_VL53L0X && VL53L0X_XSHUT_PIN >= 0) {
     digitalWrite(VL53L0X_XSHUT_PIN, LOW);
     gpio_hold_en((gpio_num_t)VL53L0X_XSHUT_PIN);
+  }
+  if (USES_LIQUID_SENSOR && LIQUID_POWER_PIN >= 0) {
+    digitalWrite(LIQUID_POWER_PIN, LOW);
+    gpio_hold_en((gpio_num_t)LIQUID_POWER_PIN);
   }
 }
 
@@ -78,22 +101,45 @@ int readDistanceBurst() {
   return burst.median();
 }
 
+bool readLiquidBurst() {
+  pinMode(LIQUID_SENSOR_PIN, LIQUID_USE_INTERNAL_PULLUP ? INPUT_PULLUP : INPUT);
+  LiquidBurst burst;
+  for (int i = 0; i < LiquidBurst::CAPACITY; ++i) {
+    bool rawHigh = (digitalRead(LIQUID_SENSOR_PIN) == HIGH);
+    burst.record(LIQUID_DETECTED_HIGH ? rawHigh : !rawHigh);
+    delay(15);
+  }
+  return burst.liquidDetected();
+}
+
 String buildReadingJson(const char* tgState) {
   bool connected = (WiFi.status() == WL_CONNECTED);
-  bool valid = (currentDistanceMm >= 0);
-  int pct = valid ? levelPercent(currentDistanceMm, THRESHOLD_FULL_MM, THRESHOLD_EMPTY_MM) : -1;
+  bool valid = currentSensorValid;
 
   String json = "{";
   json += "\"device_id\":" + jsonString(DEVICE_ID);
   json += ",\"category\":" + jsonString(ITEM_CATEGORY);
+  json += ",\"sensor_type\":" + jsonString(sensorTypeText(static_cast<SensorMode>(SENSOR_MODE)));
   json += ",\"device\":" + jsonString(MDNS_HOST);
   json += ",\"item\":" + jsonString(ITEM_NAME);
   json += ",\"location\":" + jsonString(LOCATION);
-  json += ",\"distance_mm\":" + String(currentDistanceMm);
+  if (USES_LIQUID_SENSOR) {
+    json += ",\"liquid_detected\":" + String(currentLiquidDetected ? "true" : "false");
+    json += ",\"liquid_valid\":" + String(currentLiquidValid ? "true" : "false");
+  }
+  if (USES_VL53L0X) {
+    json += ",\"distance_mm\":" + (currentVlValid ? String(currentDistanceMm) : String("null"));
+    json += ",\"vl53l0x_valid\":" + String(currentVlValid ? "true" : "false");
+  } else {
+    json += ",\"distance_mm\":null";
+  }
+  if (SENSOR_MODE == SENSOR_DUAL) {
+    json += ",\"liquid_override\":" + String(currentLiquidOverride ? "true" : "false");
+  }
   json += ",\"status\":" + jsonString(statusText(currentStatus));
   json += ",\"is_empty\":" + String(currentStatus == STATUS_EMPTY ? "true" : "false");
   json += ",\"rssi\":" + (connected ? String(WiFi.RSSI()) : String("null"));
-  json += ",\"level_percent\":" + (valid ? String(pct) : String("null"));
+  json += ",\"level_percent\":" + (valid ? String(currentLevelPercent) : String("null"));
   json += ",\"sensor_valid\":" + String(valid ? "true" : "false");
   json += ",\"full_mm\":" + String(THRESHOLD_FULL_MM);
   json += ",\"empty_mm\":" + String(THRESHOLD_EMPTY_MM);
@@ -163,7 +209,21 @@ bool sendTelegramSync(int noticeType, int distanceMm, int percent) {
     : String("✅ ") + ITEM_NAME + " SEVİYESİ YENİDEN YETERLİ";
   msg += "\n"; msg += LOCATION;
   msg += "\nCihaz: "; msg += DEVICE_ID;
-  msg += "\nÖlçüm: "; msg += String(distanceMm); msg += " mm (%"; msg += String(percent); msg += ")";
+  if (SENSOR_MODE == SENSOR_DUAL) {
+    msg += "\nÖlçüm: ";
+    if (currentVlValid) {
+      msg += String(distanceMm); msg += " mm (%"; msg += String(percent); msg += ")";
+    } else {
+      msg += "VL53L0X yok";
+    }
+    msg += "\nXKC-Y25: ";
+    msg += currentLiquidValid ? (currentLiquidDetected ? "Sıvı var" : "Sıvı yok") : "Geçersiz";
+  } else if (SENSOR_MODE == SENSOR_LIQUID_NONCONTACT) {
+    msg += "\nDurum: ";
+    msg += (noticeType == 1) ? "Sıvı seviyesi düşük / boş" : "Sıvı algılandı";
+  } else {
+    msg += "\nÖlçüm: "; msg += String(distanceMm); msg += " mm (%"; msg += String(percent); msg += ")";
+  }
 
   bool ok = bot.sendMessage(CHAT_ID, msg, "");
   client.stop();
@@ -194,24 +254,68 @@ void setup() {
   Serial.printf("\n=== %s (%s) | Döngü #%lu ===\n",
                 ITEM_NAME, DEVICE_ID, (unsigned long)rtcSequence);
 
-  // Step 1: Wake VL53L0X while Wi-Fi is off, take 5-sample median, cut sensor power via XSHUT.
+  // Step 1: Wake active sensors while Wi-Fi is off, sample burst, then sleep sensors.
   wakeSensorHardware();
-  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+  currentVlValid = false;
+  currentLiquidValid = false;
+  currentLiquidOverride = false;
+  currentDistanceMm = -1;
+  currentLiquidDetected = false;
 
-  if (lox.begin()) {
-    currentDistanceMm = readDistanceBurst();
-  } else {
-    currentDistanceMm = -1;
-    Serial.println("[Sensor] VL53L0X algılanamadı");
+  if (USES_VL53L0X) {
+    Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+    if (lox.begin()) {
+      currentDistanceMm = readDistanceBurst();
+      currentVlValid = (currentDistanceMm >= 0);
+    } else {
+      currentDistanceMm = -1;
+      Serial.println("[Sensor] VL53L0X algılanamadı");
+    }
+  }
+  if (USES_LIQUID_SENSOR) {
+    if (LIQUID_SENSOR_PIN >= 0) {
+      currentLiquidDetected = readLiquidBurst();
+      currentLiquidValid = true;
+    } else {
+      Serial.println("[Sensor] LIQUID_SENSOR_PIN geçersiz");
+    }
   }
   sleepSensorHardware();
 
-  currentStatus = classifyDistance(currentDistanceMm, THRESHOLD_FULL_MM, THRESHOLD_EMPTY_MM);
-  int pct = (currentDistanceMm >= 0)
-    ? levelPercent(currentDistanceMm, THRESHOLD_FULL_MM, THRESHOLD_EMPTY_MM)
-    : -1;
-
-  Serial.printf("[Sensor] %s | %d mm (%%%d)\n", statusText(currentStatus), currentDistanceMm, pct);
+  if (SENSOR_MODE == SENSOR_DUAL) {
+    DualReading fused = fuseSoapSensors(
+      currentVlValid,
+      currentDistanceMm,
+      THRESHOLD_FULL_MM,
+      THRESHOLD_EMPTY_MM,
+      currentLiquidValid,
+      currentLiquidDetected
+    );
+    currentSensorValid = fused.valid;
+    currentStatus = fused.status;
+    currentLevelPercent = fused.percent;
+    currentLiquidOverride = fused.liquidOverride;
+    Serial.printf("[Sensor] Dual (%s) | VL53L0X: %d mm | XKC-Y25: %s | %%%d\n",
+                  statusText(currentStatus),
+                  currentDistanceMm,
+                  currentLiquidValid ? (currentLiquidDetected ? "SIVI VAR" : "SIVI YOK") : "HATA",
+                  currentLevelPercent);
+  } else if (SENSOR_MODE == SENSOR_VL53L0X) {
+    currentSensorValid = currentVlValid;
+    currentStatus = classifyDistance(currentDistanceMm, THRESHOLD_FULL_MM, THRESHOLD_EMPTY_MM);
+    currentLevelPercent = currentSensorValid
+      ? levelPercent(currentDistanceMm, THRESHOLD_FULL_MM, THRESHOLD_EMPTY_MM)
+      : -1;
+    Serial.printf("[Sensor] %s | %d mm (%%%d)\n", statusText(currentStatus), currentDistanceMm, currentLevelPercent);
+  } else {
+    currentSensorValid = currentLiquidValid;
+    currentStatus = currentSensorValid ? classifyLiquid(currentLiquidDetected) : STATUS_UNKNOWN;
+    currentLevelPercent = currentSensorValid ? liquidLevelPercent(currentLiquidDetected) : -1;
+    Serial.printf("[Sensor] Non-contact liquid: %s (%s, %%%d)\n",
+                  currentLiquidDetected ? "DETECTED" : "EMPTY",
+                  statusText(currentStatus),
+                  currentLevelPercent);
+  }
 
   int noticeType = rtcAlarmGate.update(currentStatus, ALARM_CONFIRM_SAMPLES);
 
@@ -221,7 +325,7 @@ void setup() {
 
     const char* tgState = telegramEnabled ? (noticeType ? "SENDING" : "IDLE") : "DISABLED";
     if (noticeType != 0 && telegramEnabled) {
-      bool sent = sendTelegramSync(noticeType, currentDistanceMm, pct);
+      bool sent = sendTelegramSync(noticeType, currentDistanceMm, currentLevelPercent);
       tgState = sent ? "OK" : "ERROR";
     }
 

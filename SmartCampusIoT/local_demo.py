@@ -13,7 +13,7 @@ FULL, EMPTY = 70, 130
 
 def reading(distance):
     """Classify distance (mm) into (status, level_percent)."""
-    if distance < 0:
+    if distance is None or distance < 0:
         return 'MEASURING', None
     if distance <= FULL:
         return 'FULL', 100
@@ -22,22 +22,60 @@ def reading(distance):
     return 'MEDIUM', ((EMPTY - distance) * 100 + (EMPTY - FULL) // 2) // (EMPTY - FULL)
 
 
+def fuse_dual(distance, liquid_detected):
+    """Fuse VL53L0X distance and XKC-Y25-V state, matching C++ fuseSoapSensors()."""
+    vl_valid = distance is not None and distance >= 0
+    liq_valid = liquid_detected is not None
+    if vl_valid and liq_valid:
+        if not liquid_detected:
+            vl_status, _ = reading(distance)
+            return 'EMPTY', 0, (vl_status != 'EMPTY')
+        vl_status, vl_pct = reading(distance)
+        if vl_status == 'EMPTY' or vl_pct < 10:
+            return 'MEDIUM', 10, True
+        return vl_status, vl_pct, False
+    if vl_valid:
+        vl_status, vl_pct = reading(distance)
+        return vl_status, vl_pct, False
+    if liq_valid:
+        return ('FULL' if liquid_detected else 'EMPTY'), (100 if liquid_detected else 0), False
+    return 'MEASURING', None, False
+
+
 class NodeState:
     """In-memory state for a simulated V2 Deep-Sleep ESP32 station."""
 
-    def __init__(self, device_id, category, item, location, distance, sleep_minutes, ip):
+    def __init__(
+        self,
+        device_id,
+        category,
+        item,
+        location,
+        distance,
+        sleep_minutes,
+        ip,
+        sensor_type='vl53l0x',
+        liquid_detected=True,
+    ):
         self.device_id = device_id
         self.category = category
         self.device = device_id
         self.item = item
         self.location = location
+        self.sensor_type = sensor_type
         self.distance = distance
+        self.liquid_detected = liquid_detected
         self.sleep_minutes = sleep_minutes
         self.ip = ip
         self.started = time.monotonic()
         self.wifi = True
         self.pending = 0
-        self.confirmed_empty = distance >= EMPTY
+        if sensor_type == 'dual_vl53l0x_xkc':
+            self.confirmed_empty = (fuse_dual(distance, liquid_detected)[0] == 'EMPTY')
+        elif sensor_type == 'liquid_noncontact':
+            self.confirmed_empty = not liquid_detected
+        else:
+            self.confirmed_empty = (distance is not None and distance >= EMPTY)
         self.last_valid = self.started
         self.sequence = 1
         self.received_at = int(time.time() * 1000)
@@ -57,6 +95,7 @@ class Demo:
                 distance=85,
                 sleep_minutes=15,
                 ip='192.168.1.201',
+                sensor_type='vl53l0x',
             ),
             'soap': NodeState(
                 device_id='node-soap-1',
@@ -66,6 +105,8 @@ class Demo:
                 distance=121,
                 sleep_minutes=30,
                 ip='192.168.1.202',
+                sensor_type='dual_vl53l0x_xkc',
+                liquid_detected=True,
             ),
         }
         self.extra_devices = {}
@@ -80,15 +121,43 @@ class Demo:
             raise ValueError('Mesafe -1 veya 0–1999 mm olmalı.')
         with self.lock:
             st = self._get_node(node)
-            st.distance = value
+            if st.sensor_type == 'dual_vl53l0x_xkc':
+                st.distance = None if value < 0 else value
+                s, pct, _ = fuse_dual(st.distance, st.liquid_detected)
+                valid = pct is not None
+                empty = (s == 'EMPTY')
+            else:
+                st.sensor_type = 'vl53l0x'
+                st.distance = value
+                valid = (value >= 0)
+                empty = (value >= EMPTY)
             st.sequence += 1
             st.received_at = int(time.time() * 1000)
-            if value >= 0:
-                empty = value >= EMPTY
-                if empty != st.confirmed_empty:
-                    if not st.wifi:
-                        st.pending += 1
-                    st.confirmed_empty = empty
+            if valid and empty != st.confirmed_empty:
+                if not st.wifi:
+                    st.pending += 1
+                st.confirmed_empty = empty
+
+    def set_liquid(self, detected, node='soap'):
+        with self.lock:
+            st = self._get_node(node)
+            if st.sensor_type == 'dual_vl53l0x_xkc':
+                st.liquid_detected = None if detected is None else bool(detected)
+                s, pct, _ = fuse_dual(st.distance, st.liquid_detected)
+                valid = pct is not None
+                empty = (s == 'EMPTY')
+            else:
+                st.sensor_type = 'liquid_noncontact'
+                st.liquid_detected = bool(detected)
+                st.distance = None
+                valid = True
+                empty = not st.liquid_detected
+            st.sequence += 1
+            st.received_at = int(time.time() * 1000)
+            if valid and empty != st.confirmed_empty:
+                if not st.wifi:
+                    st.pending += 1
+                st.confirmed_empty = empty
 
     def set_wifi(self, connected, node='paper'):
         with self.lock:
@@ -119,12 +188,85 @@ class Demo:
         return dev_id, entry
 
     def _build_snapshot_unlocked(self, st, now):
+        if st.sensor_type == 'dual_vl53l0x_xkc':
+            s, pct, liq_override = fuse_dual(st.distance, st.liquid_detected)
+            vl_valid = st.distance is not None and st.distance >= 0
+            liq_valid = st.liquid_detected is not None
+            if pct is not None:
+                st.last_valid = now
+            return dict(
+                device_id=st.device_id,
+                category=st.category,
+                sensor_type='dual_vl53l0x_xkc',
+                device=st.device,
+                item=st.item,
+                location=st.location,
+                liquid_detected=bool(st.liquid_detected) if liq_valid else False,
+                liquid_valid=liq_valid,
+                distance_mm=(st.distance if vl_valid else None),
+                vl53l0x_valid=vl_valid,
+                liquid_override=liq_override,
+                status=s,
+                is_empty=(s == 'EMPTY'),
+                rssi=-56 if st.wifi else None,
+                level_percent=pct,
+                sensor_valid=(pct is not None),
+                full_mm=FULL,
+                empty_mm=EMPTY,
+                wifi_connected=st.wifi,
+                ap_active=True,
+                ip=st.ip,
+                telegram_state='DEMO',
+                pending=st.pending,
+                dropped=0,
+                uptime_s=int(now - st.started),
+                sequence=st.sequence,
+                sleep_minutes=st.sleep_minutes,
+                received_at=st.received_at,
+                sample_age_ms=int((now - st.last_valid) * 1000),
+            )
+
+        if st.sensor_type == 'liquid_noncontact':
+            s = 'FULL' if st.liquid_detected else 'EMPTY'
+            pct = 100 if st.liquid_detected else 0
+            st.last_valid = now
+            snap = dict(
+                device_id=st.device_id,
+                category=st.category,
+                sensor_type='liquid_noncontact',
+                device=st.device,
+                item=st.item,
+                location=st.location,
+                liquid_detected=st.liquid_detected,
+                distance_mm=None,
+                status=s,
+                is_empty=(not st.liquid_detected),
+                rssi=-56 if st.wifi else None,
+                level_percent=pct,
+                sensor_valid=True,
+                full_mm=FULL,
+                empty_mm=EMPTY,
+                wifi_connected=st.wifi,
+                ap_active=True,
+                ip=st.ip,
+                telegram_state='DEMO',
+                pending=st.pending,
+                dropped=0,
+                uptime_s=int(now - st.started),
+                sequence=st.sequence,
+                sleep_minutes=st.sleep_minutes,
+                received_at=st.received_at,
+                sample_age_ms=int((now - st.last_valid) * 1000),
+            )
+            return snap
+
         s, pct = reading(st.distance)
         if pct is not None:
             st.last_valid = now
         return dict(
             device_id=st.device_id,
             category=st.category,
+            sensor_type='vl53l0x',
             device=st.device,
             item=st.item,
             location=st.location,
@@ -270,6 +412,8 @@ def _apply_cli_command(demo, parts):
         if not 0 <= p <= 100:
             raise ValueError('Yüzde 0–100 olmalı.')
         demo.set_distance(round(EMPTY - p * (EMPTY - FULL) / 100), target)
+    elif len(cmd) == 2 and cmd[0] == 'liquid' and cmd[1] in ('on', 'off'):
+        demo.set_liquid(cmd[1] == 'on', target)
     elif cmd == ['error']:
         demo.set_distance(-1, target)
     elif cmd == ['offline']:
@@ -293,8 +437,8 @@ def main():
     worker.start()
     print(f'Panel: http://{args.host}:{args.port}  |  Simülasyon; gerçek Telegram mesajı gönderilmez.')
     print('Komutlar (varsayılan: paper; sabunluk için "soap ..." öneki kullanın):')
-    print('  d 100 | p 25 | error | offline | online | 5 (JSON) | 0 (çıkış)')
-    print('  Örnek: soap d 120   |   soap offline   |   paper 5')
+    print('  d 100 | p 25 | liquid on/off | error | offline | online | 5 (JSON) | 0 (çıkış)')
+    print('  Örnek: soap liquid off   |   soap liquid on   |   soap d 120   |   paper 5')
     try:
         while True:
             parts = input('Komut: ').strip().lower().split()
